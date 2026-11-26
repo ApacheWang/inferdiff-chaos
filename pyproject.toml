@@ -28,5 +28,8 @@ inferdiff-chaos = "inferdiff_chaos.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+inferdiff_chaos = ["control_panel.html"]
+
 [tool.setuptools.dynamic]
 version = { attr = "inferdiff_chaos.__version__" }

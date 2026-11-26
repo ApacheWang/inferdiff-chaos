@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chaos Control Panel</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --background: #11141b;
+      --surface: #191e28;
+      --raised: #222936;
+      --line: #343f51;
+      --text: #edf2fa;
+      --muted: #aab7cb;
+      --mint: #89ecc6;
+      --amber: #ffbd85;
+      --mono: ui-monospace, Consolas, monospace;
+      font: 16px/1.5 system-ui, sans-serif;
+      background: var(--background);
+      color: var(--text);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    .shell { width: min(100% - 2.5rem, 66rem); margin: auto; }
+    .topbar { border-bottom: 1px solid var(--line); background: var(--surface); }
+    .topbar .shell, .heading, .section-heading {
+      display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+    }
+    .topbar .shell { min-height: 3.75rem; }
+    .brand { font: 600 .9rem var(--mono); color: var(--mint); }
+    button {
+      background: var(--raised); color: var(--text); border: 1px solid var(--line);
+      border-radius: .5rem; padding: .5rem .75rem; font: inherit; cursor: pointer;
+    }
+    button:hover { border-color: var(--muted); }
+    button:focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+    button[aria-disabled="true"] { cursor: wait; opacity: .65; }
+    button[aria-pressed="true"] { color: var(--mint); border-color: var(--mint); background: #17352f; }
+    .languages { display: flex; gap: .25rem; }
+    .languages button { font-size: .85rem; }
+    main { padding-block: clamp(1.75rem, 5vw, 3.5rem); }
+    .heading { flex-wrap: wrap; margin-bottom: 1.25rem; }
+    h1, h2, p, dl, dd { margin: 0; }
+    h1 { font-size: clamp(1.75rem, 5vw, 2.65rem); line-height: 1.15; letter-spacing: -.035em; }
+    h2 { font-size: 1.1rem; line-height: 1.3; }
+    .connection { display: flex; align-items: center; gap: .5rem; color: var(--muted); font-size: .85rem; }
+    .connection::before { content: ""; width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; }
+    .connection[data-state="connected"] { color: var(--mint); }
+    .connection[data-state="offline"] { color: var(--amber); }
+    .metrics {
+      display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 1px;
+      background: var(--line); border: 1px solid var(--line); border-radius: .75rem; overflow: hidden;
+    }
+    .metrics > div { padding: .8rem 1.15rem; background: var(--surface); min-width: 0; }
+    dt { color: var(--muted); font-size: .8rem; }
+    dd { margin-top: .2rem; font: 600 1rem/1.4 var(--mono); overflow-wrap: anywhere; }
+    #fault-count { color: var(--amber); }
+    .panel {
+      margin-top: 1rem; padding: clamp(1rem, 3vw, 1.4rem);
+      background: var(--surface); border: 1px solid var(--line); border-radius: .75rem;
+    }
+    .section-heading { flex-wrap: wrap; gap: .35rem 1rem; margin-bottom: .85rem; }
+    .hint, .feedback, .command-label { font-size: .85rem; color: var(--muted); }
+    .feedback:not(:empty) { margin-top: .65rem; }
+    #change-feedback { color: var(--amber); }
+    .preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; }
+    .preset-grid button, .faults button { text-align: left; font: .8rem/1.4 var(--mono); overflow-wrap: anywhere; }
+    .preset-grid button { min-height: 2.6rem; }
+    .faults { display: flex; flex-wrap: wrap; gap: .45rem; }
+    .faults button { border-radius: 999px; }
+    .faults button::before { content: ""; display: inline-block; width: .45rem; height: .45rem;
+      margin-right: .45rem; border-radius: 50%; border: 1px solid currentColor; vertical-align: .1em; }
+    .faults button[aria-pressed="true"] { color: var(--amber); border-color: var(--amber); background: #3b2b22; }
+    .faults button[aria-pressed="true"]::before { background: currentColor; }
+    .command-list { display: grid; gap: .6rem; }
+    .command-label { display: block; margin-bottom: .25rem; }
+    .command-line {
+      display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+      padding: .35rem .4rem .35rem .75rem; border: 1px solid var(--line);
+      border-radius: .5rem; background: var(--background);
+    }
+    .command-line code { font: .8rem/1.55 var(--mono); overflow-wrap: anywhere; }
+    .command-line button { flex: none; font-size: .8rem; }
+    @media (max-width: 52rem) {
+      .preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 32rem) {
+      .shell { width: calc(100% - 1.5rem); }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .metrics > :first-child { grid-column: span 2; }
+      .command-line { align-items: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell">
+      <span class="brand">inferdiff-chaos</span>
+      <div class="languages" role="group" aria-label="Language" id="languages">
+        <button type="button" lang="en" data-language="en" aria-pressed="true">EN</button>
+        <button type="button" lang="zh-CN" data-language="zh" aria-pressed="false">中文</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="heading">
+      <h1 data-text="title">Chaos Control Panel</h1>
+      <span id="connection" class="connection" role="status" data-state="connecting">Connecting</span>
+    </div>
+    <dl class="metrics">
+      <div><dt data-text="scenario">Active scenario</dt><dd id="active-scenario">—</dd></div>
+      <div><dt data-text="faultCount">Active faults</dt><dd id="fault-count">—</dd></div>
+      <div><dt data-text="requestCount">Inference requests</dt><dd id="request-count">—</dd></div>
+    </dl>
+    <section class="panel" aria-labelledby="presets-title">
+      <div class="section-heading">
+        <h2 id="presets-title" data-text="presets">Scenario presets</h2>
+        <p class="hint" data-text="presetHint">Selecting a preset resets the fault selection.</p>
+      </div>
+      <div class="preset-grid" id="presets"></div>
+      <p class="feedback" id="change-feedback" role="status"></p>
+    </section>
+    <section class="panel" aria-labelledby="faults-title">
+      <div class="section-heading">
+        <h2 id="faults-title" data-text="faults">Fault toggles</h2>
+        <p class="hint" data-text="faultHint">Turning off a preset fault switches to honest and keeps the other faults.</p>
+      </div>
+      <div class="faults" id="faults"></div>
+    </section>
+    <section class="panel" aria-labelledby="commands-title">
+      <div class="section-heading"><h2 id="commands-title">inferdiff doctor</h2></div>
+      <div class="command-list">
+        <div>
+          <span id="openai-label" class="command-label" data-text="openai">OpenAI · full profile</span>
+          <div class="command-line">
+            <code id="openai-command">inferdiff doctor __CHAOS_BASE_URL__/v1 --api-key local --profile full</code>
+            <button type="button" data-text="copy" data-command="openai-command" aria-describedby="openai-label">Copy</button>
+          </div>
+        </div>
+        <div>
+          <span id="anthropic-label" class="command-label">Anthropic · v0.2</span>
+          <div class="command-line">
+            <code id="anthropic-command">inferdiff doctor __CHAOS_BASE_URL__ --api-key local --protocol anthropic</code>
+            <button type="button" data-text="copy" data-command="anthropic-command" aria-describedby="anthropic-label">Copy</button>
+          </div>
+        </div>
+        <div>
+          <span id="gemini-label" class="command-label">Gemini · v0.2</span>
+          <div class="command-line">
+            <code id="gemini-command">inferdiff doctor __CHAOS_BASE_URL__ --api-key local --protocol gemini</code>
+            <button type="button" data-text="copy" data-command="gemini-command" aria-describedby="gemini-label">Copy</button>
+          </div>
+        </div>
+      </div>
+      <p class="feedback" id="copy-feedback" role="status"></p>
+    </section>
+  </main>
+  <script>
+    "use strict";
+
+    const copy = {
+      en: {
+        title: "Chaos Control Panel", language: "Language", scenario: "Active scenario",
+        faultCount: "Active faults", requestCount: "Inference requests", presets: "Scenario presets",
+        presetHint: "Selecting a preset resets the fault selection.", faults: "Fault toggles",
+        faultHint: "Turning off a preset fault switches to honest and keeps the other faults.",
+        openai: "OpenAI · full profile", copy: "Copy", connecting: "Connecting",
+        connected: "Connected", offline: "Disconnected · retrying", changeFailed: "Could not apply the changes.",
+        copied: "Command copied.", manualCopy: "Command selected. Press Ctrl+C or ⌘C to copy.",
+      },
+      zh: {
+        title: "故障控制面板", language: "语言", scenario: "当前场景",
+        faultCount: "已启用的故障", requestCount: "推理请求数", presets: "预设场景",
+        presetHint: "选择预设会重置已选故障。", faults: "故障开关",
+        faultHint: "关闭预设自带的故障会切换到 honest，并保留其余故障。",
+        openai: "OpenAI · 完整检查", copy: "复制", connecting: "正在连接",
+        connected: "已连接", offline: "连接中断，正在重试", changeFailed: "未能应用更改。",
+        copied: "已复制命令。", manualCopy: "已选中命令。按 Ctrl+C 或 ⌘C 复制。",
+      },
+    };
+    const descriptionsZh = {
+      honest: "所有协议均如实报告结束状态和用量。",
+      "c1-responses-lie": "Responses 把截断的工具调用报告为 completed，并省略 arguments.done。",
+      "c1-chat-lie": "Chat 把截断的工具调用报告为 stop。",
+      "c2-reasoning-starved": "Chat 将预算耗在推理上，没有可见回答却报告 stop。",
+      "c4-missing-usage": "Chat 省略 include_usage 请求的尾部用量事件。",
+      "c5-tool-index-collision": "Chat 为两个并行工具调用分配相同的索引。",
+      "c6-utf8-corruption": "Chat 替换一个 Unicode 字符并丢弃末尾的表情符号。",
+      "c7-fake-stream": "SSE 在延迟后一次发出所有事件。",
+      "c8-model-swap": "Chat 交替报告模型名和系统指纹。",
+      "c9-anthropic-lie": "Anthropic Messages 截断工具输入 JSON 后报告 end_turn。",
+      "c10-gemini-lie": "Gemini 在 maxOutputTokens 截断文本时报告 STOP。",
+      "all-breaches": "为符合条件的请求启用所有故障。",
+    };
+
+    const get = (id) => document.getElementById(id);
+    const languageButtons = document.querySelectorAll("[data-language]");
+    const textElements = document.querySelectorAll("[data-text]");
+    const presetButtons = new Map();
+    const faultButtons = new Map();
+    let language = navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+    let numberFormat;
+    let catalog;
+    let selection;
+    let requestCount = 0;
+    let saving = false;
+    let revision = 0;
+    let changeFeedback = "";
+    let copyFeedback = "";
+
+    function showConnection(state) {
+      const indicator = get("connection");
+      const label = copy[language][state];
+      indicator.dataset.state = state;
+      if (indicator.textContent !== label) indicator.textContent = label;
+    }
+
+    function renderSelection() {
+      if (!selection) return;
+      get("active-scenario").textContent = selection.scenario;
+      get("fault-count").textContent = numberFormat.format(selection.faults.length);
+      get("request-count").textContent = numberFormat.format(requestCount);
+      for (const [name, button] of presetButtons) {
+        button.setAttribute("aria-pressed", name === selection.scenario);
+        button.setAttribute("aria-disabled", saving);
+      }
+      for (const [name, button] of faultButtons) {
+        button.setAttribute("aria-pressed", selection.faults.includes(name));
+        button.setAttribute("aria-disabled", saving);
+      }
+    }
+
+    function translateDescriptions() {
+      if (!catalog) return;
+      const description = (name, english) => language === "zh" ? descriptionsZh[name] ?? english : english;
+      for (const [name, button] of presetButtons) button.title = description(name, catalog.scenarios.get(name).description);
+      for (const [name, button] of faultButtons) button.title = description(name, catalog.faults[name]);
+    }
+
+    function renderFeedback() {
+      get("change-feedback").textContent = copy[language][changeFeedback] ?? "";
+      get("copy-feedback").textContent = copy[language][copyFeedback] ?? "";
+    }
+
+    function setLanguage(nextLanguage) {
+      language = nextLanguage;
+      document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+      numberFormat = new Intl.NumberFormat(document.documentElement.lang);
+      document.title = copy[language].title;
+      get("languages").setAttribute("aria-label", copy[language].language);
+      for (const button of languageButtons) button.setAttribute("aria-pressed", button.dataset.language === language);
+      for (const element of textElements) element.textContent = copy[language][element.dataset.text];
+      showConnection(get("connection").dataset.state);
+      translateDescriptions();
+      renderSelection();
+      renderFeedback();
+    }
+
+    function addButton(parent, name, onClick) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = name;
+      button.addEventListener("click", onClick);
+      get(parent).append(button);
+      return button;
+    }
+
+    function loadCatalog(data) {
+      catalog = {scenarios: new Map(data.scenarios.map((preset) => [preset.name, preset])), faults: data.faults};
+      for (const name of catalog.scenarios.keys()) {
+        presetButtons.set(name, addButton("presets", name, () => saveSelection(name, [])));
+      }
+      for (const name of Object.keys(catalog.faults)) {
+        faultButtons.set(name, addButton("faults", name, () => toggleFault(name)));
+      }
+      translateDescriptions();
+    }
+
+    async function request(path, options) {
+      const response = await fetch(path, {cache: "no-store", ...options});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    }
+
+    async function refresh() {
+      const readRevision = revision;
+      try {
+        if (saving) return;
+        const data = await request("/_chaos/scenarios");
+        if (readRevision !== revision) return;
+        if (!catalog) loadCatalog(data);
+        selection = {scenario: data.scenario, faults: data.active_faults};
+        requestCount = data.request_count;
+        showConnection("connected");
+        renderSelection();
+      } catch {
+        if (readRevision === revision) showConnection("offline");
+      } finally {
+        window.setTimeout(refresh, 1500);
+      }
+    }
+
+    async function saveSelection(scenario, faults) {
+      if (saving) return;
+      saving = true;
+      revision += 1;
+      changeFeedback = "";
+      renderSelection();
+      renderFeedback();
+      try {
+        selection = await request("/_chaos/scenario", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({scenario, faults}),
+        });
+        showConnection("connected");
+      } catch {
+        changeFeedback = "changeFailed";
+      } finally {
+        saving = false;
+        renderSelection();
+        renderFeedback();
+      }
+    }
+
+    function toggleFault(name) {
+      if (saving) return;
+      const faults = new Set(selection.faults);
+      if (!faults.delete(name)) faults.add(name);
+      const preset = catalog.scenarios.get(selection.scenario);
+      const keepsPreset = preset.faults.every((fault) => faults.has(fault));
+      saveSelection(keepsPreset ? preset.name : "honest", [...faults]);
+    }
+
+    async function copyCommand(command) {
+      try {
+        await navigator.clipboard.writeText(command.textContent);
+        copyFeedback = "copied";
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(command);
+        const selected = window.getSelection();
+        selected.removeAllRanges();
+        selected.addRange(range);
+        copyFeedback = "manualCopy";
+        try {
+          if (document.execCommand("copy")) copyFeedback = "copied";
+        } catch {
+          // Leave the command selected so the user can copy it directly.
+        }
+      }
+      renderFeedback();
+    }
+
+    for (const button of languageButtons) button.addEventListener("click", () => setLanguage(button.dataset.language));
+    for (const button of document.querySelectorAll("[data-command]")) {
+      button.addEventListener("click", () => copyCommand(get(button.dataset.command)));
+    }
+    setLanguage(language);
+    refresh();
+  </script>
+</body>
+</html>

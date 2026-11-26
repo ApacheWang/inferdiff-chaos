@@ -7,9 +7,12 @@ import socket
 import threading
 import time
 from collections.abc import Iterable
+from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote
+from importlib.resources import files
+from ipaddress import IPv6Address, ip_address
+from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from . import openai, providers
@@ -61,6 +64,7 @@ class ChaosServer(ThreadingHTTPServer):
     ) -> None:
         self._selection = (scenario, resolve_faults(scenario, faults))
         self._lock = threading.Lock()
+        self._request_count = 0
         self._seeded_request_number = 0
         self.model = model
         self.ttft_ms = _delay_ms(ttft_ms, "ttft_ms")
@@ -73,6 +77,10 @@ class ChaosServer(ThreadingHTTPServer):
         with self._lock:
             return self._selection
 
+    def snapshot(self) -> tuple[str, frozenset[str], int]:
+        with self._lock:
+            return (*self._selection, self._request_count)
+
     def switch(self, scenario: str, faults: str | Iterable[str] = ()) -> frozenset[str]:
         active = resolve_faults(scenario, faults)
         with self._lock:
@@ -82,6 +90,7 @@ class ChaosServer(ThreadingHTTPServer):
     def new_request(self, requested_model: object, *, seeded: bool = False) -> RequestContext:
         with self._lock:
             _, faults = self._selection
+            self._request_count += 1
             if seeded:
                 self._seeded_request_number += 1
             seeded_number = self._seeded_request_number if seeded else None
@@ -119,6 +128,25 @@ class ChaosHandler(BaseHTTPRequestHandler):
     def _error(self, status: HTTPStatus, message: str) -> None:
         self.close_connection = True
         self._send_json({"error": {"message": message, "type": "invalid_request_error"}}, status)
+
+    def _send_control_panel(self) -> None:
+        host, port, *_ = self.server.server_address
+        # A wildcard listener can be reached through its loopback address.
+        host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+        authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        template = files(__package__).joinpath("control_panel.html").read_text(encoding="utf-8")
+        body = template.replace("__CHAOS_BASE_URL__", escape(f"http://{authority}")).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
 
     def _read_payload(self) -> dict | None:
         try:
@@ -167,11 +195,14 @@ class ChaosHandler(BaseHTTPRequestHandler):
         if path == "/health":
             scenario, _ = self.server.selection()
             self._send_json({"status": "ok", "scenario": scenario})
+        elif path == "/_chaos":
+            self._send_control_panel()
         elif path == "/_chaos/scenarios":
-            scenario, active = self.server.selection()
+            scenario, active, request_count = self.server.snapshot()
             self._send_json({
                 "scenario": scenario,
                 "active_faults": sorted(active),
+                "request_count": request_count,
                 "scenarios": [
                     {"name": name, "description": preset.description, "faults": sorted(preset.faults)}
                     for name, preset in SCENARIOS.items()
@@ -190,6 +221,33 @@ class ChaosHandler(BaseHTTPRequestHandler):
             }]})
         else:
             self._error(HTTPStatus.NOT_FOUND, "Unknown endpoint.")
+
+    def _allows_scenario_change(self) -> bool:
+        origins = self.headers.get_all("Origin", [])
+        if not origins:
+            # CLI clients do not send an Origin header.
+            return True
+        if len(origins) != 1:
+            return False
+        try:
+            origin = urlsplit(origins[0])
+            host = origin.hostname
+            if not host or self.headers.get_all("Host") != [origin.netloc]:
+                return False
+            authority = f"[{host}]" if ":" in host else host
+            port = origin.port
+            if port is not None:
+                authority = f"{authority}:{port}"
+            if origins[0].lower() != f"http://{authority}":
+                return False
+            if host in {"localhost", "localhost."}:
+                return True
+            address = ip_address(host)
+            if isinstance(address, IPv6Address):
+                address = address.ipv4_mapped or address
+            return address.is_loopback
+        except ValueError:
+            return False
 
     def _switch(self, payload: dict) -> None:
         scenario = payload.get("scenario")
@@ -210,6 +268,9 @@ class ChaosHandler(BaseHTTPRequestHandler):
         gemini_path = _GEMINI_PATH.fullmatch(path)
         if path not in ("/_chaos/scenario", "/v1/chat/completions", "/v1/responses", "/v1/messages") and not gemini_path:
             self._error(HTTPStatus.NOT_FOUND, "Unknown endpoint.")
+            return
+        if path == "/_chaos/scenario" and not self._allows_scenario_change():
+            self._error(HTTPStatus.FORBIDDEN, "Scenario changes require a same-origin loopback browser request.")
             return
 
         payload = self._read_payload()

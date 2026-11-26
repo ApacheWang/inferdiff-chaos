@@ -1,5 +1,7 @@
 # inferdiff-chaos
 
+[![CI](https://github.com/ApacheWang/inferdiff-chaos/actions/workflows/ci.yml/badge.svg)](https://github.com/ApacheWang/inferdiff-chaos/actions/workflows/ci.yml)
+
 [English](#english) · [简体中文](#简体中文)
 
 ## English
@@ -25,6 +27,8 @@ inferdiff doctor http://127.0.0.1:8787 --api-key local --protocol gemini
 The `honest` preset yields Grade A+ on the full OpenAI profile. It reports a token cap truthfully: for example, a clipped tool call ends with Chat Completions `length` or Responses `response.incomplete`.
 
 ### Switch scenarios
+
+Open [the local Chaos Control Panel](http://127.0.0.1:8787/_chaos/) to switch presets, toggle faults, watch the inference request count, and copy `inferdiff doctor` commands for the running server. The panel works offline in English and Simplified Chinese. Use your server's port if it differs from `8787`.
 
 ```sh
 curl http://127.0.0.1:8787/health
@@ -89,6 +93,8 @@ inferdiff doctor http://127.0.0.1:8787 --api-key local --protocol gemini
 `honest` 场景在完整的 OpenAI 检查中获得 A+。达到 token 上限时，模拟服务会如实报告状态。例如，工具调用被截断时，Chat Completions 返回 `length`，Responses 发出 `response.incomplete`。
 
 ### 运行时切换场景
+
+打开[本地故障控制面板](http://127.0.0.1:8787/_chaos/)，即可切换预设、启停故障、查看推理请求计数，并复制适用于当前服务的 `inferdiff doctor` 命令。面板支持中英文，可离线使用。如果服务使用其他端口，请替换 `8787`。
 
 ```sh
 curl http://127.0.0.1:8787/health

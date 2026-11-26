@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -202,6 +203,72 @@ class ChaosEndToEndTests(unittest.TestCase):
         )
         self.assertTrue(all(scenarios.values()))
 
+    def test_control_panel_is_served_on_both_paths_without_external_resources(self):
+        csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
+        for path in ("/_chaos/", "/_chaos"):
+            with self.subTest(path=path):
+                request = Request(self.base_url + path, headers={"Host": "untrusted.example"})
+                with self.http.open(request, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers.get_content_type(), "text/html")
+                    self.assertEqual(response.headers.get_content_charset(), "utf-8")
+                    self.assertEqual(response.headers["Content-Security-Policy"], csp)
+                    html = response.read().decode("utf-8")
+                self.assertIn(f"inferdiff doctor {self.base_url}/v1", html)
+                self.assertIn("中文", html)
+                urls = re.findall(r"(?:https?://|(?<=[\"'(=])//)[^\s\"'<>)]*", html, re.IGNORECASE)
+                for url in urls:
+                    self.assertIn(url, {self.base_url, self.base_url + "/v1"})
+
+    def test_control_panel_rejects_cross_origin_scenario_switches(self):
+        attempts = (
+            {"Origin": "https://evil.example"},
+            {"Origin": "http://evil.example", "Host": "evil.example"},
+            {"Origin": "http://127.0.0.1"},
+            {"Origin": "null"},
+            {"Origin": self.base_url + "/_chaos/"},
+        )
+        for headers in attempts:
+            with self.subTest(headers=headers):
+                with self.assertRaises(HTTPError) as rejected:
+                    self.get_json("/_chaos/scenario", {"scenario": "c1-chat-lie"}, headers=headers)
+                with rejected.exception as response:
+                    self.assertEqual(response.status, 403)
+        self.assertEqual(self.get_json("/health")["scenario"], "honest")
+
+    def test_control_panel_switches_from_same_origin_and_cli(self):
+        payload = {"scenario": "c1-chat-lie", "faults": ["c4-missing-usage"]}
+        result = self.get_json("/_chaos/scenario", payload, headers={"Origin": self.base_url})
+        self.assertEqual(result, {
+            "status": "ok", "scenario": "c1-chat-lie", "faults": ["c1-chat-lie", "c4-missing-usage"],
+        })
+        catalog = self.get_json("/_chaos/scenarios")
+        self.assertEqual(catalog["scenario"], result["scenario"])
+        self.assertEqual(catalog["active_faults"], result["faults"])
+
+        self.switch_scenario("honest")  # A CLI request sends no Origin header.
+        self.assertEqual(self.get_json("/_chaos/scenarios")["active_faults"], [])
+
+        port = self.server.server_port
+        for host in ("localhost", "localhost.", "[::1]", "[::ffff:7f00:1]"):
+            with self.subTest(host=host):
+                authority = f"{host}:{port}"
+                headers = {"Host": authority, "Origin": f"http://{authority}"}
+                result = self.get_json("/_chaos/scenario", payload, headers=headers)
+                self.assertEqual(result["scenario"], payload["scenario"])
+
+    def test_control_panel_counts_only_inference_requests_across_scenarios(self):
+        self.assertEqual(self.get_json("/_chaos/scenarios").get("request_count"), 0)
+        with self.http.open(self.base_url + "/_chaos/", timeout=5) as response:
+            response.read()
+        self.get_json("/v1/models")
+        self.get_json("/v1/chat/completions", {"seed": 42})
+        self.switch_scenario("c4-missing-usage")
+        self.get_json("/v1/responses", {})
+        self.get_json("/v1/messages", {})
+        self.get_json("/v1beta/models/inferdiff-chaos:generateContent", {})
+        self.assertEqual(self.get_json("/_chaos/scenarios")["request_count"], 4)
+
     def test_all_breaches_exercises_multiple_contracts(self):
         self.switch_scenario("all-breaches")
         report = self.doctor()
@@ -262,6 +329,7 @@ class PackagingEndToEndTests(unittest.TestCase):
                 self.assertEqual(metadata.get_all("License-File"), ["LICENSE"])
                 self.assertIsNone(metadata["Requires-Dist"])
                 self.assertIn(metadata_file.replace("METADATA", "licenses/LICENSE"), archive.namelist())
+                self.assertIn("inferdiff_chaos/control_panel.html", archive.namelist())
 
             installed = scratch / "installed"
             install = subprocess.run(
