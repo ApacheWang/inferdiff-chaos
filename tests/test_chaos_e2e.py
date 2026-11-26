@@ -1,0 +1,284 @@
+"""Cross-check the localhost server against the real inferdiff doctor."""
+
+import contextlib
+import email.parser
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+import zipfile
+
+from inferdiff import canary
+
+from inferdiff_chaos import __version__
+from inferdiff_chaos.server import create_server
+
+
+ROOT = Path(__file__).resolve().parents[1]
+OPENAI_PROBES = tuple(f"C{number}" for number in range(1, 9))
+PROVIDER_PROBES = tuple(probe for probe in ("C9", "C10") if probe in canary.PROBE_CATALOG)
+PROBES = OPENAI_PROBES + PROVIDER_PROBES
+
+
+class ChaosEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.server = create_server(port=0)
+        self.addCleanup(self.server.server_close)
+        self.worker = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.02}
+        )
+        self.worker.start()
+        self.addCleanup(self.worker.join)
+        self.addCleanup(self.server.shutdown)
+        host, port = self.server.server_address
+        self.base_url = f"http://{host}:{port}"
+        self.http = build_opener(ProxyHandler({}))
+
+    def get_json(self, path, payload=None, *, headers=None):
+        if payload is None:
+            request = Request(self.base_url + path, headers=headers or {})
+        else:
+            request = Request(
+                self.base_url + path,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", **(headers or {})},
+            )
+        with self.http.open(request, timeout=5) as response:
+            return json.load(response)
+
+    def switch_scenario(self, scenario, **options):
+        self.get_json("/_chaos/scenario", {"scenario": scenario, **options})
+        self.assertEqual(self.get_json("/health"), {"status": "ok", "scenario": scenario})
+
+    def doctor(self):
+        options = {"only": PROBES} if PROVIDER_PROBES else {}
+        return canary.run_doctor(
+            base_url=self.base_url + "/v1",
+            profile="full",
+            api_key="local-test-key",
+            timeout=5,
+            strict=True,
+            **options,
+        )
+
+    def assert_probe_statuses(self, report, expected):
+        statuses = {probe: expected.get(probe, "PASS") for probe in PROBES}
+        self.assertEqual(
+            {result.probe_id: result.status for result in report.results},
+            statuses,
+            report.to_dict(),
+        )
+        self.assertEqual(report.error_count, 0)
+        self.assertEqual(report.p0_count, sum(status == "FAIL" for status in expected.values()))
+        self.assertEqual(report.warning_count, sum(status == "WARN" for status in expected.values()))
+        return {result.probe_id: result for result in report.results}
+
+    def assert_honest(self):
+        report = self.doctor()
+        self.assert_probe_statuses(report, {})
+        self.assertEqual(report.grade, "A+")
+        self.assertEqual(report.exit_code, 0)
+
+    def test_honest_gets_top_grade(self):
+        models = self.get_json("/v1/models")
+        self.assertEqual(models["object"], "list")
+        self.assertTrue(models["data"][0]["id"])
+        self.assert_honest()
+
+    def test_honest_gets_top_grade_from_doctor_cli(self):
+        # Pass a trace directory so the real CLI leaves no artifacts in the project.
+        with tempfile.TemporaryDirectory() as traces:
+            result = subprocess.run(
+                [sys.executable, "-W", "error", "-m", "inferdiff", "doctor", self.base_url,
+                 "--api-key", "local-test-key", "--profile", "full", "--timeout", "5",
+                 "--save-dir", traces, "--strict", "--json"],
+                capture_output=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+        self.assertEqual(report["grade"], "A+", report)
+        self.assertEqual(report["p0_count"], 0)
+
+    def test_openai_faults_trigger_the_exact_canary(self):
+        cases = (
+            ("c1-responses-lie", "C1", "P0", "FAIL", "/v1/responses breach:"),
+            ("c1-chat-lie", "C1", "P0", "FAIL", "json_valid=false"),
+            ("c2-reasoning-starved", "C2", "P0", "FAIL", "empty visible content"),
+            ("c4-missing-usage", "C4", "P1", "WARN", "trailing usage missing"),
+            ("c5-tool-index-collision", "C5", "P0", "FAIL", "shared index"),
+            ("c6-utf8-corruption", "C6", "P0", "FAIL", "U+FFFD replacement char"),
+            ("c7-fake-stream", "C7", "P1", "WARN", "latency in TTFT"),
+            ("c8-model-swap", "C8", "P2", "WARN", "system_fingerprint drifted"),
+        )
+        for scenario, probe, severity, status, evidence in cases:
+            with self.subTest(scenario=scenario):
+                self.switch_scenario(scenario)
+                report = self.doctor()
+                result = self.assert_probe_statuses(report, {probe: status})[probe]
+                self.assertEqual((result.code, result.severity), (canary.PROBE_CATALOG[probe][0], severity))
+                self.assertIn(evidence, result.summary)
+                self.assertEqual(report.exit_code, {"P0": 2, "P1": 3, "P2": 0}[severity])
+
+                if scenario == "c1-responses-lie":
+                    chat_trace, responses_trace = result.traces
+                    self.assertEqual(chat_trace.summary.assembled["finish_reason"], "length")
+                    self.assertEqual(responses_trace.summary.assembled["terminal_status"], "completed")
+                    self.assertEqual([finding.detector_id for finding in result.findings], ["D1"])
+                    self.assertIn("missing response.function_call_arguments.done", result.findings[0].message)
+                elif scenario == "c1-chat-lie":
+                    (trace,) = result.traces
+                    self.assertEqual(trace.summary.assembled["finish_reason"], "stop")
+                    self.assertEqual([finding.detector_id for finding in result.findings], ["D1"])
+                elif scenario == "c2-reasoning-starved":
+                    self.assertEqual([finding.detector_id for finding in result.findings], ["D2"])
+                elif scenario == "c5-tool-index-collision":
+                    (trace,) = result.traces
+                    tool_starts = [
+                        tool
+                        for frame in trace.frames
+                        for tool in (frame.norm or {}).get("tool_deltas", [])
+                        if tool.get("id")
+                    ]
+                    self.assertEqual([tool["index"] for tool in tool_starts], [0, 0])
+                    self.assertNotEqual(tool_starts[0]["id"], tool_starts[1]["id"])
+                    self.assertEqual({finding.detector_id for finding in result.findings}, {"D1"})
+
+    @unittest.skipUnless("C9" in PROVIDER_PROBES, "C9 requires inferdiff v0.2")
+    def test_anthropic_lie_triggers_c9(self):
+        self.switch_scenario("c9-anthropic-lie")
+        report = self.doctor()
+        result = self.assert_probe_statuses(report, {"C9": "FAIL"})["C9"]
+        self.assertEqual(report.exit_code, 2)
+        self.assertEqual((result.code, result.severity), ("anthropic_stream_contract", "P0"))
+        self.assertEqual(result.details["stop_reason"], "end_turn")
+        self.assertEqual(result.details["incomplete_tool_indices"], [0])
+        self.assertIn("incomplete tool input JSON requires stop_reason=max_tokens", result.details["violations"])
+
+    @unittest.skipUnless("C10" in PROVIDER_PROBES, "C10 requires inferdiff v0.2")
+    def test_gemini_lie_triggers_c10(self):
+        self.switch_scenario("c10-gemini-lie")
+        report = self.doctor()
+        result = self.assert_probe_statuses(report, {"C10": "FAIL"})["C10"]
+        self.assertEqual(report.exit_code, 2)
+        self.assertEqual((result.code, result.severity), ("gemini_stream_contract", "P0"))
+        self.assertEqual(result.details["finish_reason"], "STOP")
+        self.assertIn("Gemini output reached maxOutputTokens without finishReason=MAX_TOKENS", result.details["violations"])
+
+    def test_dynamic_switch_recovers_without_restart(self):
+        self.assert_honest()
+        self.switch_scenario("c1-chat-lie")
+        report = self.doctor()
+        self.assert_probe_statuses(report, {"C1": "FAIL"})
+        self.assertEqual(report.grade, "F")
+        self.switch_scenario("honest")
+        self.assert_honest()
+
+    def test_fault_flags_compose_and_can_be_cleared(self):
+        self.switch_scenario("honest", faults=["c4-missing-usage", "c6-utf8-corruption"])
+        catalog = self.get_json("/_chaos/scenarios")
+        self.assertEqual(catalog["active_faults"], ["c4-missing-usage", "c6-utf8-corruption"])
+        self.assert_probe_statuses(self.doctor(), {"C4": "WARN", "C6": "FAIL"})
+        self.switch_scenario("honest")
+        self.assert_honest()
+
+    def test_scenario_catalog_has_named_presets_and_descriptions(self):
+        catalog = self.get_json("/_chaos/scenarios")
+        scenarios = {entry["name"]: entry["description"] for entry in catalog["scenarios"]}
+        self.assertEqual(
+            set(scenarios),
+            {"honest", "all-breaches", "c1-responses-lie", "c1-chat-lie", "c2-reasoning-starved",
+             "c4-missing-usage", "c5-tool-index-collision", "c6-utf8-corruption", "c7-fake-stream",
+             "c8-model-swap", "c9-anthropic-lie", "c10-gemini-lie"},
+        )
+        self.assertTrue(all(scenarios.values()))
+
+    def test_all_breaches_exercises_multiple_contracts(self):
+        self.switch_scenario("all-breaches")
+        report = self.doctor()
+        expected = {"C1": "FAIL", "C2": "FAIL", "C4": "WARN", "C5": "FAIL",
+                    "C6": "FAIL", "C7": "WARN", "C8": "WARN"}
+        expected.update(dict.fromkeys(PROVIDER_PROBES, "FAIL"))
+        self.assert_probe_statuses(report, expected)
+        self.assertEqual(report.grade, "F")
+
+    def test_secret_headers_are_not_logged(self):
+        tokens = {
+            "Authorization": "Bearer local-openai-secret-example",
+            "x-api-key": "local-anthropic-secret-example",
+            "x-goog-api-key": "local-gemini-secret-example",
+        }
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.get_json("/v1/models", headers=tokens)
+            with self.assertRaises(HTTPError) as rejected:
+                self.get_json("/_chaos/scenario", {"scenario": "does-not-exist"}, headers=tokens)
+            with rejected.exception as response:
+                self.assertEqual(response.status, 400)
+        logs = stdout.getvalue() + stderr.getvalue()
+        for header, value in tokens.items():
+            self.assertNotIn(header.casefold(), logs.casefold())
+            self.assertNotIn(value.removeprefix("Bearer "), logs)
+
+
+class PackagingEndToEndTests(unittest.TestCase):
+    def test_offline_wheel_and_installed_cli_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            scratch = Path(temp)
+            project = scratch / "project"
+            shutil.copytree(
+                ROOT / "src", project / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info")
+            )
+            for filename in ("LICENSE", "README.md", "pyproject.toml"):
+                shutil.copy2(ROOT / filename, project / filename)
+            wheel_dir = scratch / "dist"
+            wheel_dir.mkdir()
+            offline_env = os.environ | {"PIP_NO_INDEX": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+            build = subprocess.run(
+                [sys.executable, "-W", "error", "-c",
+                 "import sys; from setuptools import build_meta; build_meta.build_wheel(sys.argv[1])",
+                 str(wheel_dir)],
+                cwd=project, env=offline_env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            (wheel,) = wheel_dir.glob("*.whl")
+            self.assertTrue(wheel.name.endswith("-py3-none-any.whl"), wheel.name)
+            with zipfile.ZipFile(wheel) as archive:
+                (metadata_file,) = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+                metadata = email.parser.BytesParser().parsebytes(archive.read(metadata_file))
+                self.assertEqual(metadata["Name"], "inferdiff-chaos")
+                self.assertEqual(metadata["Version"], __version__)
+                self.assertEqual(metadata["Requires-Python"], ">=3.11")
+                self.assertEqual(metadata["License-Expression"], "MIT")
+                self.assertEqual(metadata.get_all("License-File"), ["LICENSE"])
+                self.assertIsNone(metadata["Requires-Dist"])
+                self.assertIn(metadata_file.replace("METADATA", "licenses/LICENSE"), archive.namelist())
+
+            installed = scratch / "installed"
+            install = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-deps", "--no-index",
+                 "--target", str(installed), str(wheel)],
+                cwd=scratch, env=offline_env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+            cli = installed / "bin" / ("inferdiff-chaos.exe" if os.name == "nt" else "inferdiff-chaos")
+            version = subprocess.run(
+                [str(cli), "--version"], cwd=scratch,
+                env=offline_env | {"PYTHONPATH": str(installed), "PYTHONWARNINGS": "error"},
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(version.returncode, 0, version.stderr)
+            self.assertEqual(version.stdout.strip(), f"inferdiff-chaos {__version__}")
+
+
+if __name__ == "__main__":
+    unittest.main()
