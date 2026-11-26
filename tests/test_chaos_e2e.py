@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -27,11 +28,24 @@ ROOT = Path(__file__).resolve().parents[1]
 OPENAI_PROBES = tuple(f"C{number}" for number in range(1, 9))
 PROVIDER_PROBES = tuple(probe for probe in ("C9", "C10") if probe in canary.PROBE_CATALOG)
 PROBES = OPENAI_PROBES + PROVIDER_PROBES
+NEW_SCENARIOS = {
+    "c3-ignore-eos-early-stop", "http-503-overload", "http-429-rate-limit", "midstream-drop", "slow-ttft",
+}
+STREAM_PATHS = (
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1beta/models/inferdiff-chaos:streamGenerateContent?alt=sse",
+)
 
 
 class ChaosEndToEndTests(unittest.TestCase):
     def setUp(self):
-        self.server = create_server(port=0)
+        self.http = build_opener(ProxyHandler({}))
+        self.start_server()
+
+    def start_server(self, **options):
+        self.server = create_server(port=0, **options)
         self.addCleanup(self.server.server_close)
         self.worker = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.02}
@@ -41,7 +55,14 @@ class ChaosEndToEndTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         host, port = self.server.server_address
         self.base_url = f"http://{host}:{port}"
-        self.http = build_opener(ProxyHandler({}))
+
+    def open_stream(self, path, **payload):
+        request = Request(
+            self.base_url + path,
+            data=json.dumps({"stream": True, **payload}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        return self.http.open(request, timeout=5)
 
     def get_json(self, path, payload=None, *, headers=None):
         if payload is None:
@@ -56,7 +77,11 @@ class ChaosEndToEndTests(unittest.TestCase):
             return json.load(response)
 
     def switch_scenario(self, scenario, **options):
-        self.get_json("/_chaos/scenario", {"scenario": scenario, **options})
+        try:
+            self.get_json("/_chaos/scenario", {"scenario": scenario, **options})
+        except HTTPError as rejected:
+            with rejected:
+                self.fail(f"Could not select {scenario!r}: HTTP {rejected.code} {rejected.read()!r}")
         self.assertEqual(self.get_json("/health"), {"status": "ok", "scenario": scenario})
 
     def doctor(self):
@@ -154,6 +179,95 @@ class ChaosEndToEndTests(unittest.TestCase):
                     self.assertNotEqual(tool_starts[0]["id"], tool_starts[1]["id"])
                     self.assertEqual({finding.detector_id for finding in result.findings}, {"D1"})
 
+    def test_ignore_eos_early_stop_triggers_c3(self):
+        self.switch_scenario("c3-ignore-eos-early-stop")
+        report = self.doctor()
+        result = self.assert_probe_statuses(report, {"C3": "WARN"})["C3"]
+        self.assertEqual(report.exit_code, 3)
+        self.assertEqual((result.code, result.severity), (canary.PROBE_CATALOG["C3"][0], "P1"))
+        self.assertIn("ignore_eos=true clipped to 8/96 tokens (D3)", result.summary)
+        self.assertEqual([finding.detector_id for finding in result.findings], ["D3"])
+        (trace,) = result.traces
+        self.assertEqual(trace.summary.assembled["reported_usage"]["completion_tokens"], 8)
+        self.assertEqual(trace.summary.assembled["finish_reason"], "stop")
+
+        chat = self.get_json("/v1/chat/completions", {"ignore_eos": True, "max_tokens": 4})
+        self.assertEqual(chat["usage"]["completion_tokens"], 4)
+        self.assertEqual(chat["choices"][0]["finish_reason"], "length")
+        chat = self.get_json("/v1/chat/completions", {"ignore_eos": True, "max_tokens": 12, "stop": ["END"]})
+        self.assertEqual(chat["usage"]["completion_tokens"], 12)
+        self.assertEqual(chat["choices"][0]["finish_reason"], "length")
+
+    def test_http_faults_send_json_before_any_stream(self):
+        for scenario, code, retry_after in (
+            ("http-503-overload", 503, None),
+            ("http-429-rate-limit", 429, "1"),
+        ):
+            self.switch_scenario(scenario)
+            for path in STREAM_PATHS:
+                with self.subTest(scenario=scenario, path=path):
+                    with self.assertRaises(HTTPError) as rejected:
+                        with self.open_stream(path) as response:
+                            response.read()
+                    with rejected.exception as response:
+                        self.assertEqual(response.status, code)
+                        self.assertEqual(response.headers.get_content_type(), "application/json")
+                        self.assertEqual(response.headers.get("Retry-After"), retry_after)
+                        error = json.load(response)["error"]
+                    self.assertTrue(error["message"])
+                    self.assertTrue(error["type"])
+
+    def test_midstream_drop_closes_after_two_nonterminal_sse_events(self):
+        self.switch_scenario("midstream-drop")
+        gemini_stream = STREAM_PATHS[-1]
+        capped = {"generationConfig": {"maxOutputTokens": 1}}
+        cases = [(path, {}) for path in STREAM_PATHS] + [(gemini_stream, capped)]
+        for path, payload in cases:
+            with self.subTest(path=path, payload=payload):
+                with self.open_stream(path, **payload) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers.get_content_type(), "text/event-stream")
+                    wire = response.read()
+                self.assertTrue(wire.endswith(b"\n\n"))
+                frames = wire.removesuffix(b"\n\n").split(b"\n\n")
+                self.assertEqual(len(frames), 2)
+                for frame in frames:
+                    (data,) = [line[6:] for line in frame.splitlines() if line.startswith(b"data: ")]
+                    chunk = json.loads(data)  # A [DONE] sentinel is not JSON.
+                    if path == "/v1/chat/completions":
+                        self.assertIsNone(chunk["choices"][0].get("finish_reason"))
+                    elif path == "/v1/responses":
+                        self.assertIn(chunk["type"], {"response.created", "response.in_progress"})
+                    elif path == "/v1/messages":
+                        self.assertIn(chunk["type"], {"message_start", "content_block_start"})
+                    else:
+                        self.assertNotIn("finishReason", chunk["candidates"][0])
+
+        gemini_json = gemini_stream.partition("?")[0]
+        (chunk,) = self.get_json(gemini_json, capped)
+        self.assertEqual(chunk["candidates"][0]["finishReason"], "MAX_TOKENS")
+
+    def test_slow_ttft_delays_first_event_by_default(self):
+        self.switch_scenario("slow-ttft")
+        started = time.monotonic()
+        with self.open_stream("/v1/chat/completions") as response:
+            self.assertTrue(response.readline().startswith(b"data: "))
+            self.assertGreaterEqual(time.monotonic() - started, 0.40)
+            self.assertTrue(response.read().endswith(b"data: [DONE]\n\n"))
+
+    def test_slow_ttft_honors_custom_delay_and_paces_later_events(self):
+        self.start_server(ttft_ms=700, token_delay_ms=75)
+        self.switch_scenario("slow-ttft")
+        started = time.monotonic()
+        with self.open_stream("/v1/chat/completions") as response:
+            self.assertTrue(response.readline().startswith(b"data: "))
+            first = time.monotonic()
+            self.assertGreaterEqual(first - started, 0.65)
+            self.assertEqual(response.readline(), b"\n")
+            self.assertTrue(response.readline().startswith(b"data: "))
+            self.assertGreaterEqual(time.monotonic() - first, 0.04)
+            self.assertTrue(response.read().endswith(b"data: [DONE]\n\n"))
+
     @unittest.skipUnless("C9" in PROVIDER_PROBES, "C9 requires inferdiff v0.2")
     def test_anthropic_lie_triggers_c9(self):
         self.switch_scenario("c9-anthropic-lie")
@@ -199,7 +313,7 @@ class ChaosEndToEndTests(unittest.TestCase):
             set(scenarios),
             {"honest", "all-breaches", "c1-responses-lie", "c1-chat-lie", "c2-reasoning-starved",
              "c4-missing-usage", "c5-tool-index-collision", "c6-utf8-corruption", "c7-fake-stream",
-             "c8-model-swap", "c9-anthropic-lie", "c10-gemini-lie"},
+             "c8-model-swap", "c9-anthropic-lie", "c10-gemini-lie"} | NEW_SCENARIOS,
         )
         self.assertTrue(all(scenarios.values()))
 
@@ -216,6 +330,8 @@ class ChaosEndToEndTests(unittest.TestCase):
                     html = response.read().decode("utf-8")
                 self.assertIn(f"inferdiff doctor {self.base_url}/v1", html)
                 self.assertIn("中文", html)
+                for scenario in NEW_SCENARIOS:
+                    self.assertTrue(scenario in html, f"{scenario!r} is missing from the control panel")
                 urls = re.findall(r"(?:https?://|(?<=[\"'(=])//)[^\s\"'<>)]*", html, re.IGNORECASE)
                 for url in urls:
                     self.assertIn(url, {self.base_url, self.base_url + "/v1"})

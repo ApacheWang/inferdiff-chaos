@@ -11,6 +11,7 @@ FAULTS = MappingProxyType({
     "c1-responses-lie": "OpenAI Responses reports a clipped tool call as completed and omits arguments.done.",
     "c1-chat-lie": "OpenAI Chat reports stop for a clipped tool call.",
     "c2-reasoning-starved": "OpenAI Chat spends the budget on reasoning and stops with no visible answer.",
+    "c3-ignore-eos-early-stop": "OpenAI stops after 8 tokens on larger fixed budgets with ignore_eos enabled.",
     "c4-missing-usage": "OpenAI Chat skips the usage chunk requested with include_usage.",
     "c5-tool-index-collision": "OpenAI Chat gives two parallel tool calls the same index.",
     "c6-utf8-corruption": "OpenAI Chat replaces a Unicode character and drops a trailing emoji.",
@@ -18,7 +19,15 @@ FAULTS = MappingProxyType({
     "c8-model-swap": "OpenAI Chat alternates the reported model and system fingerprint.",
     "c9-anthropic-lie": "Anthropic Messages reports end_turn after clipping tool input JSON.",
     "c10-gemini-lie": "Gemini reports STOP after clipping text at maxOutputTokens.",
+    "http-503-overload": "Inference returns HTTP 503 with a JSON error before streaming.",
+    "http-429-rate-limit": "Inference returns HTTP 429 with a JSON error and Retry-After: 1.",
+    "midstream-drop": "SSE closes after two events with no terminal event.",
+    "slow-ttft": "SSE delays its first event by 450 ms by default, then streams incrementally.",
 })
+
+_ALL_BREACHES = frozenset(FAULTS) - {
+    "c3-ignore-eos-early-stop", "http-503-overload", "http-429-rate-limit", "midstream-drop", "slow-ttft",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +39,7 @@ class Scenario:
 SCENARIOS = MappingProxyType({
     "honest": Scenario("Streams truthful terminal events and usage for all supported protocols.", frozenset()),
     **{name: Scenario(description, frozenset((name,))) for name, description in FAULTS.items()},
-    "all-breaches": Scenario("Enables every fault on the request shapes it applies to.", frozenset(FAULTS)),
+    "all-breaches": Scenario("Combines the original protocol faults on matching requests.", _ALL_BREACHES),
 })
 
 

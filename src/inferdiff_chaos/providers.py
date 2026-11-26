@@ -178,9 +178,13 @@ def _gemini_chunk(
     return chunk
 
 
-def gemini(payload: dict, context: RequestContext) -> Iterator[Event]:
+def gemini(payload: dict, context: RequestContext, *, midstream_drop: bool = False) -> Iterator[Event]:
     tokens, reason = _gemini_content(payload, context)
     fragments = list(_fragments(tokens))
+    if midstream_drop:
+        for fragment in (fragments + [""])[:2]:
+            yield None, _gemini_chunk(context, fragment)
+        return
     for fragment in fragments[:-1]:
         yield None, _gemini_chunk(context, fragment)
     yield None, _gemini_chunk(context, fragments[-1], reason, len(tokens))

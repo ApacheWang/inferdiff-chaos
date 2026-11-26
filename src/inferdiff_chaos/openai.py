@@ -177,13 +177,18 @@ def _output(payload: JsonObject, context: RequestContext, *, responses_api: bool
         return _Output(tools=tuple(clipped_tools), clipped=clipped, lies_about_clip=forced, tokens=tokens)
 
     if payload.get("ignore_eos") is True and budget is not None:
-        size = min(budget, 512)
+        early_stop = (
+            "c3-ignore-eos-early-stop" in faults
+            and budget > 8
+            and not any(payload.get(key) for key in ("stop", "stop_token_ids", "stop_regex"))
+        )
+        size = 8 if early_stop else min(budget, 512)
         values = [str(i) for i in range(1, size + 1)]
         text = tuple(
             (" " if start else "") + " ".join(values[start:start + 16])
             for start in range(0, size, 16)
         )
-        return _Output(text=text, clipped=True, tokens=size)
+        return _Output(text=text, clipped=not early_stop, tokens=size)
 
     text = _text_parts(prompt)
     if not responses_api and "c2-reasoning-starved" in faults:

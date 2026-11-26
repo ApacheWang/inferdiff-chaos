@@ -184,6 +184,7 @@
       "c1-responses-lie": "Responses 把截断的工具调用报告为 completed，并省略 arguments.done。",
       "c1-chat-lie": "Chat 把截断的工具调用报告为 stop。",
       "c2-reasoning-starved": "Chat 将预算耗在推理上，没有可见回答却报告 stop。",
+      "c3-ignore-eos-early-stop": "OpenAI 在 ignore_eos 为 true 且预算超过 8 个 token 时提前结束。",
       "c4-missing-usage": "Chat 省略 include_usage 请求的尾部用量事件。",
       "c5-tool-index-collision": "Chat 为两个并行工具调用分配相同的索引。",
       "c6-utf8-corruption": "Chat 替换一个 Unicode 字符并丢弃末尾的表情符号。",
@@ -191,7 +192,11 @@
       "c8-model-swap": "Chat 交替报告模型名和系统指纹。",
       "c9-anthropic-lie": "Anthropic Messages 截断工具输入 JSON 后报告 end_turn。",
       "c10-gemini-lie": "Gemini 在 maxOutputTokens 截断文本时报告 STOP。",
-      "all-breaches": "为符合条件的请求启用所有故障。",
+      "http-503-overload": "推理请求在开始流式传输前收到 HTTP 503 和 JSON 错误。",
+      "http-429-rate-limit": "推理请求收到 HTTP 429、JSON 错误和 Retry-After: 1。",
+      "midstream-drop": "发出两个 SSE 事件后关闭连接，省略终止事件。",
+      "slow-ttft": "首个 SSE 事件默认延迟 450 毫秒，之后逐条发出事件。",
+      "all-breaches": "对符合条件的请求叠加原有的协议故障。",
     };
 
     const get = (id) => document.getElementById(id);
